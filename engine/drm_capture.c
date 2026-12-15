@@ -5,6 +5,7 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +20,82 @@
 
 struct DrmCapture {
     int fd;
+    char card_path[32]; /* e.g. "/dev/dri/card0" — the card we scan out from */
 };
+
+/* Extract the PCI bus ID (e.g. "0000:05:00.0") from a sysfs device path.
+ * The resolved path looks like
+ *   /sys/devices/pci0000:00/.../0000:05:00.0/drm/card0
+ * so we scan every component, not just the last one. */
+static bool sysfs_pci_bus_id(const char *link_path, char *out, size_t out_sz) {
+    char real[PATH_MAX];
+    if (!realpath(link_path, real)) return false;
+    /* Walk components back-to-front; the PCI BDF is the deepest one. */
+    char *end = real + strlen(real);
+    while (end > real) {
+        char *start = end;
+        while (start > real && *(start - 1) != '/') start--;
+        size_t len = (size_t)(end - start);
+        /* PCI BDF: dddd:bb:ss.f */
+        if (len == 12 && start[4] == ':' && start[7] == ':' && start[10] == '.') {
+            bool ok = true;
+            for (int i = 0; i < 12; i++) {
+                if (i == 4 || i == 7 || i == 10) continue;
+                char c = start[i];
+                bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!hex) { ok = false; break; }
+            }
+            if (ok) {
+                if (len + 1 > out_sz) return false;
+                memcpy(out, start, len);
+                out[len] = '\0';
+                return true;
+            }
+        }
+        end = start;
+        while (end > real && *(end - 1) == '/') end--;
+    }
+    return false;
+}
+
+/*
+ * Resolve the /dev/dri/renderD* node belonging to the DRM card we capture
+ * from. On multi-GPU systems (iGPU + eGPU) the scanout card and the default
+ * render node (renderD128, usually the iGPU) can be different devices.
+ * VAAPI/GBM/EGL work MUST happen on the same GPU that owns the scanout
+ * framebuffers, otherwise imported dma-bufs decode to black.
+ */
+const char *drm_capture_card_path(DrmCapture *cap) {
+    return cap ? cap->card_path : NULL;
+}
+
+int drm_capture_render_node(DrmCapture *cap, char *buf, size_t buf_sz) {
+    if (!cap || !buf || buf_sz == 0) return -1;
+    /* "/dev/dri/card0" -> "/sys/class/drm/card0" */
+    const char *base = strrchr(cap->card_path, '/');
+    if (!base) return -1;
+    char card_sys[64], conn_sys[80];
+    snprintf(card_sys, sizeof(card_sys), "/sys/class/drm%s", base);
+    snprintf(conn_sys, sizeof(conn_sys), "%s/device", card_sys);
+    char pci[32];
+    if (!sysfs_pci_bus_id(conn_sys, pci, sizeof(pci))) return -1;
+
+    /* Render node minors start at 128 (renderD128 = first GPU, ...), so
+     * scan the whole minor space rather than just 0..15. */
+    for (int idx = 0; idx < 256; idx++) {
+        char rend_sys[80];
+        snprintf(rend_sys, sizeof(rend_sys), "/sys/class/drm/renderD%d", idx);
+        char probe[96];
+        snprintf(probe, sizeof(probe), "%s/device", rend_sys);
+        char rpci[32];
+        if (!sysfs_pci_bus_id(probe, rpci, sizeof(rpci))) continue;
+        if (strcmp(rpci, pci) == 0) {
+            snprintf(buf, buf_sz, "/dev/dri/renderD%d", idx);
+            return 0;
+        }
+    }
+    return -1;
+}
 
 static const char *connector_type_name(uint32_t ctype) {
     switch (ctype) {
@@ -212,6 +288,8 @@ static int find_active_crtc(int fd, uint32_t *out_crtc_id, uint32_t *out_w,
 DrmCapture *drm_capture_open(void) {
     int chosen_fd = -1;
     int fallback_fd = -1;
+    char chosen_path[32] = {0};
+    char fallback_path[32] = {0};
 
     for (int idx = 0; idx < 4; idx++) {
         char path[32];
@@ -233,10 +311,12 @@ DrmCapture *drm_capture_open(void) {
         char dname[32];
         if (find_active_crtc(fd, &cid, &cw, &ch, &vr, &ori, dname, sizeof(dname), &ext) == 0) {
             chosen_fd = fd;
+            snprintf(chosen_path, sizeof(chosen_path), "%s", path);
             break;
         }
         if (fallback_fd < 0) {
             fallback_fd = fd;
+            snprintf(fallback_path, sizeof(fallback_path), "%s", path);
         } else {
             close(fd);
         }
@@ -259,6 +339,9 @@ DrmCapture *drm_capture_open(void) {
         return NULL;
     }
     cap->fd = final_fd;
+    /* Remember which card we picked so VAAPI can be pinned to its render node */
+    snprintf(cap->card_path, sizeof(cap->card_path), "%s",
+             (chosen_fd >= 0) ? chosen_path : fallback_path);
     return cap;
 }
 
@@ -312,6 +395,7 @@ int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
     drmModePlaneRes *pres = drmModeGetPlaneResources(cap->fd);
     if (!pres) return -1;
 
+    bool saw_zero_handles = false;
     for (uint32_t i = 0; i < pres->count_planes && out_frame->num_planes < DECKREC_MAX_PLANES; i++) {
         drmModePlane *plane = drmModeGetPlane(cap->fd, pres->planes[i]);
         if (!plane) continue;
@@ -399,7 +483,17 @@ int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
 
         for (int k = 0; k < DECKREC_MAX_DMABUF_PLANES; k++) {
             uint32_t h = fb2->handles[k];
-            if (h == 0) break;
+            if (h == 0) {
+                /*
+                 * Recent DRM kernels zero GETFB2 GEM handles for clients that
+                 * are neither DRM master nor CAP_SYS_ADMIN (anti-handle-leak
+                 * hardening). Without a handle we cannot PRIME-export the
+                 * plane. Remember it and surface the reason below only if the
+                 * whole grab ends up empty, instead of recording black.
+                 */
+                saw_zero_handles = true;
+                break;
+            }
             cp.num_planes = k + 1;
             cp.offsets[k] = fb2->offsets[k];
             cp.pitches[k] = fb2->pitches[k];
@@ -448,6 +542,20 @@ int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
     }
 
     drmModeFreePlaneResources(pres);
+
+    if (out_frame->num_planes == 0 && saw_zero_handles) {
+        static bool zero_handle_warned = false;
+        if (!zero_handle_warned) {
+            zero_handle_warned = true;
+            fprintf(stderr,
+                    "[drm] GETFB2 returned zero GEM handles: this kernel only "
+                    "fills handles for DRM master or CAP_SYS_ADMIN clients, so "
+                    "plane capture yields nothing. Fix: "
+                    "sudo setcap cap_sys_admin+ep <path-to-deckrec-engine>. "
+                    "Further occurrences are suppressed.\n");
+        }
+        return -1;
+    }
 
     if (out_frame->num_planes > 1) {
         qsort(out_frame->planes, (size_t)out_frame->num_planes, sizeof(CapturedPlane), cmp_planes_zpos);

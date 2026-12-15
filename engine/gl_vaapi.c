@@ -535,7 +535,8 @@ static void create_selftest_textures(GlVaapiPipeline *p) {
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-GlVaapiPipeline *gl_vaapi_create(AVBufferRef *va_hw_dev, int out_w, int out_h,
+GlVaapiPipeline *gl_vaapi_create(AVBufferRef *va_hw_dev, const char *render_node,
+                                 int out_w, int out_h,
                                  ResMode res_mode, RotationMode rot_override,
                                  int fallback_rotation, int selftest_plane_rot) {
     GlVaapiPipeline *p = calloc(1, sizeof(*p));
@@ -559,9 +560,12 @@ GlVaapiPipeline *gl_vaapi_create(AVBufferRef *va_hw_dev, int out_w, int out_h,
     AVVAAPIDeviceContext *vactx = (AVVAAPIDeviceContext *)hwdev->hwctx;
     p->va_dpy = vactx->display;
 
-    p->render_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    /* GBM/EGL device must live on the same GPU as the scanout card, so the
+     * caller resolves the render node from the captured DRM card (multi-GPU). */
+    const char *rnode = (render_node && render_node[0]) ? render_node : "/dev/dri/renderD128";
+    p->render_fd = open(rnode, O_RDWR | O_CLOEXEC);
     if (p->render_fd < 0) {
-        fprintf(stderr, "[gl] cannot open /dev/dri/renderD128: %s\n", strerror(errno));
+        fprintf(stderr, "[gl] cannot open %s: %s\n", rnode, strerror(errno));
         goto fail;
     }
     p->gbm = gbm_create_device(p->render_fd);

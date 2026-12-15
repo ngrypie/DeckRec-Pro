@@ -20,5 +20,16 @@ if [ -f "$ROOT/bin/deckrec-core" ]; then
 fi
 cp "$ROOT/py_modules/"*.py "$DEST/py_modules/"
 
+# Recent DRM kernels only return GEM handles from MODE_GETFB2 to DRM master
+# or CAP_SYS_ADMIN clients; without it plane capture silently yields black
+# frames. Grant the engine the minimum capability it needs at install time.
+if command -v setcap >/dev/null 2>&1; then
+  setcap cap_sys_admin+ep "$DEST/bin/deckrec-engine" \
+    && echo "setcap cap_sys_admin+ep applied to bin/deckrec-engine." \
+    || echo "WARNING: setcap failed; recording may produce black frames on newer kernels."
+else
+  echo "WARNING: setcap not found; run 'sudo setcap cap_sys_admin+ep $DEST/bin/deckrec-engine' manually."
+fi
+
 systemctl restart plugin_loader.service
 echo "DeckRec Pro installed into $DEST and Decky PluginLoader restarted."

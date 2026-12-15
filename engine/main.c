@@ -515,15 +515,40 @@ int main(int argc, char **argv) {
     int out_w = 0, out_h = 0;
     deckrec_compute_output_dims(crtc_w, crtc_h, xf, cfg.res_mode, &out_w, &out_h);
 
+    /*
+     * Resolve the VAAPI/GBM render node. On multi-GPU systems (e.g. Steam
+     * Deck + eGPU) the scanout card and the default renderD128 can belong to
+     * different GPUs; encoding must happen on the card that owns the captured
+     * framebuffers, otherwise imported dma-bufs come out black. DECKREC_RENDER_NODE
+     * allows an explicit override (also used in --selftest where no DRM card
+     * is opened).
+     */
+    char render_node[64] = {0};
+    const char *env_rnode = getenv("DECKREC_RENDER_NODE");
+    if (env_rnode && env_rnode[0]) {
+        snprintf(render_node, sizeof(render_node), "%s", env_rnode);
+    } else if (drm && drm_capture_render_node(drm, render_node, sizeof(render_node)) == 0) {
+        fprintf(stderr, "[main] using render node %s (scanout card %s)\n",
+                render_node, drm_capture_card_path(drm));
+    } else {
+        snprintf(render_node, sizeof(render_node), "/dev/dri/renderD128");
+        if (drm) {
+            fprintf(stderr,
+                    "[main] warning: could not resolve render node for %s, "
+                    "falling back to %s (multi-GPU capture may produce black frames)\n",
+                    drm_capture_card_path(drm), render_node);
+        }
+    }
+
     /* Create FFmpeg VAAPI hardware device */
     AVBufferRef *va_hw_dev = NULL;
-    if (av_hwdevice_ctx_create(&va_hw_dev, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", NULL, 0) < 0) {
-        fprintf(stderr, "[main] failed to open VAAPI device /dev/dri/renderD128\n");
+    if (av_hwdevice_ctx_create(&va_hw_dev, AV_HWDEVICE_TYPE_VAAPI, render_node, NULL, 0) < 0) {
+        fprintf(stderr, "[main] failed to open VAAPI device %s\n", render_node);
         if (drm) drm_capture_close(drm);
         return 1;
     }
 
-    GlVaapiPipeline *glp = gl_vaapi_create(va_hw_dev, out_w, out_h, cfg.res_mode, cfg.rotation,
+    GlVaapiPipeline *glp = gl_vaapi_create(va_hw_dev, render_node, out_w, out_h, cfg.res_mode, cfg.rotation,
                                            cfg.fallback_rotation, cfg.selftest_plane_rot);
     if (!glp) {
         av_buffer_unref(&va_hw_dev);

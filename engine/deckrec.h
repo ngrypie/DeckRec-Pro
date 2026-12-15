@@ -140,13 +140,16 @@ void drm_capture_close(DrmCapture *cap);
 int drm_capture_probe(DrmCapture *cap, uint32_t *out_crtc_w, uint32_t *out_crtc_h,
                       uint32_t *out_vrefresh, int *out_orientation,
                       char *out_name, size_t name_sz, int *out_is_external);
+int drm_capture_render_node(DrmCapture *cap, char *buf, size_t buf_sz);
+const char *drm_capture_card_path(DrmCapture *cap);
 int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
                      CapturedFrame *out_frame);
 void drm_capture_release_frame(CapturedFrame *frame);
 
 /* GLES2 / GBM / VAAPI VPP zero-copy compositor & scaler */
 typedef struct GlVaapiPipeline GlVaapiPipeline;
-GlVaapiPipeline *gl_vaapi_create(AVBufferRef *va_hw_dev, int out_w, int out_h,
+GlVaapiPipeline *gl_vaapi_create(AVBufferRef *va_hw_dev, const char *render_node,
+                                 int out_w, int out_h,
                                  ResMode res_mode, RotationMode rot_override,
                                  int fallback_rotation, int selftest_plane_rot);
 void gl_vaapi_destroy(GlVaapiPipeline *pipe);

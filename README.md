@@ -46,3 +46,16 @@ Requires `podman` and `python3` on SteamOS / Linux:
 bash scripts/build_steamdeck.sh
 sudo ./install.sh
 ```
+
+## Multi-GPU systems (eGPU) & kernel requirements
+
+- **eGPU / hybrid graphics.** The engine automatically pins VAAPI, GBM and EGL
+  to the render node of the DRM card that owns the active scanout connector
+  (resolved via sysfs PCI bus ID), so capturing from an eGPU while the iGPU
+  drives the internal panel encodes correctly. You can override the node with
+  `DECKREC_RENDER_NODE=/dev/dri/renderD129`.
+- **Newer kernels (DRM hardening).** Kernels that zero GEM handles in
+  `MODE_GETFB2` for unprivileged clients require `CAP_SYS_ADMIN` for plane
+  capture. `install.sh` applies `sudo setcap cap_sys_admin+ep` to
+  `bin/deckrec-engine` automatically; if you install the ZIP manually, run
+  that `setcap` command yourself or recording will produce black frames.
