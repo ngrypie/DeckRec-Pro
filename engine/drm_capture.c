@@ -379,60 +379,140 @@ static int cmp_planes_zpos(const void *a, const void *b) {
     return ra - rb;
 }
 
-int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
-                     CapturedFrame *out_frame) {
-    memset(out_frame, 0, sizeof(*out_frame));
-    if (!cap) return -1;
+/*
+ * KMS topology cache. A full re-probe (resources, connectors, encoders,
+ * CRTC state and per-plane properties) costs dozens of ioctls; repeating
+ * that on every captured frame makes the grab loop jittery under
+ * compositor load and shows up as micro-stutters in the recording.
+ * Plane geometry only changes on mode/plane reconfiguration, so refresh
+ * the cache a few times per second and per frame only query the plane's
+ * current FB assignment (drmModeGetPlane) plus GETFB2/PRIME.
+ */
+#define TOPO_REFRESH_NS 250000000ULL /* 250 ms */
 
-    uint32_t crtc_id = 0;
-    if (find_active_crtc(cap->fd, &crtc_id, &out_frame->crtc_w, &out_frame->crtc_h,
-                         &out_frame->vrefresh, &out_frame->panel_orientation,
-                         out_frame->display_name, sizeof(out_frame->display_name),
-                         &out_frame->is_external) != 0) {
-        return -1;
+typedef struct {
+    uint32_t plane_id;
+    int ptype;
+    uint64_t zpos;
+    uint64_t plane_rot;
+    int64_t crtc_x, crtc_y;
+    uint64_t crtc_w, crtc_h;
+    int64_t src_x, src_y;
+    uint64_t src_w, src_h;
+} CachedPlane;
+
+static struct {
+    bool valid;
+    uint64_t when_ns;
+    uint32_t crtc_id;
+    uint32_t crtc_w, crtc_h;
+    uint32_t vrefresh;
+    int orientation;
+    int is_external;
+    char name[32];
+    int n_planes;
+    CachedPlane planes[DECKREC_MAX_PLANES];
+} g_topo;
+
+static void topo_refresh(int fd) {
+    uint32_t crtc_id = 0, cw = 0, ch = 0, vr = 60;
+    int ori = 0, ext = 0;
+    char name[32] = {0};
+    if (find_active_crtc(fd, &crtc_id, &cw, &ch, &vr, &ori, name, sizeof(name), &ext) != 0) {
+        g_topo.valid = false;
+        return;
     }
+    g_topo.when_ns = deckrec_mono_ns();
+    g_topo.valid = true;
+    g_topo.crtc_id = crtc_id;
+    g_topo.crtc_w = cw;
+    g_topo.crtc_h = ch;
+    g_topo.vrefresh = vr;
+    g_topo.orientation = ori;
+    g_topo.is_external = ext;
+    snprintf(g_topo.name, sizeof(g_topo.name), "%s", name);
+    g_topo.n_planes = 0;
 
-    drmModePlaneRes *pres = drmModeGetPlaneResources(cap->fd);
-    if (!pres) return -1;
-
-    bool saw_zero_handles = false;
-    for (uint32_t i = 0; i < pres->count_planes && out_frame->num_planes < DECKREC_MAX_PLANES; i++) {
-        drmModePlane *plane = drmModeGetPlane(cap->fd, pres->planes[i]);
+    drmModePlaneRes *pres = drmModeGetPlaneResources(fd);
+    if (!pres) return;
+    for (uint32_t i = 0; i < pres->count_planes && g_topo.n_planes < DECKREC_MAX_PLANES; i++) {
+        drmModePlane *plane = drmModeGetPlane(fd, pres->planes[i]);
         if (!plane) continue;
         if (plane->crtc_id != crtc_id || plane->fb_id == 0) {
             drmModeFreePlane(plane);
             continue;
         }
-
-        int ptype = 1;
-        uint64_t zpos = 0;
-        uint64_t plane_rot = DRM_MODE_ROTATE_0;
-        int64_t crtc_x = 0, crtc_y = 0;
-        uint64_t crtc_w = out_frame->crtc_w, crtc_h = out_frame->crtc_h;
-        uint64_t src_x = 0, src_y = 0, src_w = 0, src_h = 0;
-
+        CachedPlane cp;
+        memset(&cp, 0, sizeof(cp));
+        cp.plane_id = plane->plane_id;
+        cp.ptype = 1;
+        cp.plane_rot = DRM_MODE_ROTATE_0;
+        cp.crtc_w = cw;
+        cp.crtc_h = ch;
         drmModeObjectProperties *props =
-            drmModeObjectGetProperties(cap->fd, plane->plane_id, DRM_MODE_OBJECT_PLANE);
+            drmModeObjectGetProperties(fd, plane->plane_id, DRM_MODE_OBJECT_PLANE);
         if (props) {
             for (uint32_t j = 0; j < props->count_props; j++) {
-                drmModePropertyRes *pr = drmModeGetProperty(cap->fd, props->props[j]);
+                drmModePropertyRes *pr = drmModeGetProperty(fd, props->props[j]);
                 if (!pr) continue;
                 uint64_t val = props->prop_values[j];
-                if (strcmp(pr->name, "type") == 0) ptype = (int)val;
-                else if (strcmp(pr->name, "zpos") == 0) zpos = val;
-                else if (strcmp(pr->name, "rotation") == 0) plane_rot = val;
-                else if (strcmp(pr->name, "CRTC_X") == 0) crtc_x = (int64_t)(int32_t)val;
-                else if (strcmp(pr->name, "CRTC_Y") == 0) crtc_y = (int64_t)(int32_t)val;
-                else if (strcmp(pr->name, "CRTC_W") == 0) crtc_w = val;
-                else if (strcmp(pr->name, "CRTC_H") == 0) crtc_h = val;
-                else if (strcmp(pr->name, "SRC_X") == 0) src_x = val;
-                else if (strcmp(pr->name, "SRC_Y") == 0) src_y = val;
-                else if (strcmp(pr->name, "SRC_W") == 0) src_w = val;
-                else if (strcmp(pr->name, "SRC_H") == 0) src_h = val;
+                if (strcmp(pr->name, "type") == 0) cp.ptype = (int)val;
+                else if (strcmp(pr->name, "zpos") == 0) cp.zpos = val;
+                else if (strcmp(pr->name, "rotation") == 0) cp.plane_rot = val;
+                else if (strcmp(pr->name, "CRTC_X") == 0) cp.crtc_x = (int64_t)(int32_t)val;
+                else if (strcmp(pr->name, "CRTC_Y") == 0) cp.crtc_y = (int64_t)(int32_t)val;
+                else if (strcmp(pr->name, "CRTC_W") == 0) cp.crtc_w = val;
+                else if (strcmp(pr->name, "CRTC_H") == 0) cp.crtc_h = val;
+                else if (strcmp(pr->name, "SRC_X") == 0) cp.src_x = val;
+                else if (strcmp(pr->name, "SRC_Y") == 0) cp.src_y = val;
+                else if (strcmp(pr->name, "SRC_W") == 0) cp.src_w = val;
+                else if (strcmp(pr->name, "SRC_H") == 0) cp.src_h = val;
                 drmModeFreeProperty(pr);
             }
             drmModeFreeObjectProperties(props);
         }
+        drmModeFreePlane(plane);
+        if ((cp.plane_rot & DRM_MODE_ROTATE_MASK) == 0) cp.plane_rot |= DRM_MODE_ROTATE_0;
+        g_topo.planes[g_topo.n_planes++] = cp;
+    }
+    drmModeFreePlaneResources(pres);
+}
+
+int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
+                     CapturedFrame *out_frame) {
+    memset(out_frame, 0, sizeof(*out_frame));
+    if (!cap) return -1;
+
+    uint64_t now_ns = deckrec_mono_ns();
+    if (!g_topo.valid || now_ns - g_topo.when_ns >= TOPO_REFRESH_NS) {
+        topo_refresh(cap->fd);
+    }
+    if (!g_topo.valid) return -1;
+
+    out_frame->crtc_w = g_topo.crtc_w;
+    out_frame->crtc_h = g_topo.crtc_h;
+    out_frame->vrefresh = g_topo.vrefresh;
+    out_frame->panel_orientation = g_topo.orientation;
+    out_frame->is_external = g_topo.is_external;
+    snprintf(out_frame->display_name, sizeof(out_frame->display_name), "%s", g_topo.name);
+
+    bool saw_zero_handles = false;
+    for (int i = 0; i < g_topo.n_planes && out_frame->num_planes < DECKREC_MAX_PLANES; i++) {
+        const CachedPlane *tp = &g_topo.planes[i];
+        drmModePlane *plane = drmModeGetPlane(cap->fd, tp->plane_id);
+        if (!plane) continue;
+        if (plane->crtc_id != g_topo.crtc_id || plane->fb_id == 0) {
+            drmModeFreePlane(plane);
+            continue;
+        }
+
+        int ptype = tp->ptype;
+        uint64_t zpos = tp->zpos;
+        uint64_t plane_rot = tp->plane_rot;
+        int64_t crtc_x = tp->crtc_x, crtc_y = tp->crtc_y;
+        uint64_t crtc_w = tp->crtc_w, crtc_h = tp->crtc_h;
+        int64_t src_x = tp->src_x, src_y = tp->src_y;
+        uint64_t src_w = tp->src_w, src_h = tp->src_h;
 
         if ((plane_rot & DRM_MODE_ROTATE_MASK) == 0) {
             plane_rot |= DRM_MODE_ROTATE_0;
@@ -540,8 +620,6 @@ int drm_capture_grab(DrmCapture *cap, int include_overlays, int include_cursor,
             }
         }
     }
-
-    drmModeFreePlaneResources(pres);
 
     if (out_frame->num_planes == 0 && saw_zero_handles) {
         static bool zero_handle_warned = false;

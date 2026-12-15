@@ -37,7 +37,7 @@ Hardware screen & audio recorder, library, editor, and wireless exporter plugin 
 ## Installation on Steam Deck
 
 ### From ZIP (no terminal required)
-1. Download `DeckRec-Pro-v4.1.1.zip` from **Releases**.
+1. Download `DeckRec-Pro-v4.1.2.zip` from **Releases**.
 2. In Gaming Mode, open **Decky → Settings (gear icon) → Developer → Install Plugin from ZIP** and select the downloaded file.
 
 ### Building from source
